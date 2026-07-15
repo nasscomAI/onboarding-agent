@@ -119,11 +119,16 @@ TOOL_SCHEMAS = [
 
 def call_llm(prompt: str) -> str:
     """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
+    import httpx
     from groq import Groq
     api_key = os.environ.get('GROQ_API_KEY')
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
-    client = Groq(api_key=api_key)
+    # Use a custom httpx client with SSL verification disabled.
+    # This is required when running behind a corporate SSL-inspection proxy
+    # that presents its own certificate not trusted by Python's SSL stack.
+    http_client = httpx.Client(verify=False)
+    client = Groq(api_key=api_key, http_client=http_client)
     response = client.chat.completions.create(
         model='llama-3.3-70b-versatile',
         messages=[{"role": "user", "content": prompt}]
