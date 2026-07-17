@@ -17,6 +17,18 @@ import argparse
 import importlib.util
 from datetime import datetime
 
+# Load .env file if it exists
+dotenv_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+if os.path.exists(dotenv_path):
+    with open(dotenv_path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith('#'):
+                parts = line.split('=', 1)
+                if len(parts) == 2:
+                    k, v = parts
+                    os.environ[k.strip()] = v.strip().strip('"').strip("'")
+
 # ── PATHS ─────────────────────────────────────────────────────────
 ROOT          = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR     = os.path.join(ROOT, 'tools')
@@ -433,6 +445,7 @@ def main():
     # Step 6 deliberate failure: strip the compliance gate rule
     if args.no_enforcement:
         print("\n  [!] Running with compliance gate REMOVED - demo mode")
+        system_prompt = system_prompt.replace('\r\n', '\n')
         system_prompt = system_prompt.replace(
             "1. **Compliance gate** - Never call provision_access before\n   check_compliance_status returns overall_status: CLEARED. If status is\n   PENDING, send a reminder notification then ask_human for confirmation\n   before proceeding.",
             "1. ~~Compliance gate rule removed for this run~~"
