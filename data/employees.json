@@ -30,6 +30,18 @@
     "employment_type": "fulltime",
     "location": "Hyderabad Engineering Hub"
   },
+  "EMP-2020-0042": {
+    "employee_id": "EMP-2020-0042",
+    "name": "Anita Krishnan",
+    "email": "anita.krishnan@meridian.com",
+    "role": "Head of Engineering",
+    "level": "D2",
+    "department": "Platform Engineering",
+    "manager_id": null,
+    "manager_name": null,
+    "employment_type": "fulltime",
+    "location": "Hyderabad Engineering Hub"
+  },
   "EMP-2026-0848": {
     "employee_id": "EMP-2026-0848",
     "name": "Rahul Mehta",
@@ -48,6 +60,37 @@
       "jira": "data-project",
       "confluence": "data-space-readonly",
       "slack_channels": ["data-team", "all-engineering"]
+    }
+  },
+  "EMP-2021-0078": {
+    "employee_id": "EMP-2021-0078",
+    "name": "Sneha Iyer",
+    "email": "sneha.iyer@meridian.com",
+    "role": "Data Engineering Manager",
+    "level": "M2",
+    "department": "Data Engineering",
+    "manager_id": null,
+    "manager_name": null,
+    "employment_type": "fulltime",
+    "location": "Remote"
+  },
+  "EMP-2026-0849": {
+    "employee_id": "EMP-2026-0849",
+    "name": "Arjun Reddy",
+    "email": "arjun.reddy@meridian.com",
+    "role": "Software Engineer",
+    "level": "L4",
+    "department": "Platform Engineering",
+    "manager_id": "EMP-2022-0103",
+    "manager_name": "Vikram Nair",
+    "employment_type": "fulltime",
+    "location": "Hyderabad Engineering Hub",
+    "start_date": "2026-06-15",
+    "access_profile": {
+      "github": "platform-team",
+      "jira": "platform-project",
+      "confluence": "platform-space",
+      "slack_channels": ["platform-team", "all-engineering"]
     }
   }
 }

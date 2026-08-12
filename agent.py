@@ -13,6 +13,7 @@ Run:
 import os
 import sys
 import json
+import time
 import argparse
 import importlib.util
 from datetime import datetime
@@ -26,19 +27,112 @@ EMPLOYEES_DB  = os.path.join(DATA_DIR, 'employees.json')
 COMPLIANCE_DB = os.path.join(DATA_DIR, 'compliance_state.json')
 CACHE_PATH    = os.path.join(DATA_DIR, 'session_cache.json')
 
+# Rule 2 (system_prompt.md): a tool call that fails is retried at most this
+# many times, then the agent escalates to the manager and stops.
+MAX_TOOL_RETRIES = 3
+
+# Backoff (seconds) between tool retries: 0.1, 0.2, ... exponential.
+TOOL_RETRY_BACKOFF_SECONDS = 0.1
+
+# Rule 4 (system_prompt.md): transient LLM API failures are retried before
+# giving up on the run.
+LLM_MAX_RETRIES = 3
+LLM_RETRY_BACKOFF_SECONDS = 0.2
+
+# Rule 4 (system_prompt.md): keys whose values are personal data and must be
+# masked in console logs (never in the model prompt, which legitimately needs
+# the email to send notifications).
+SENSITIVE_KEYS = {'email', 'name', 'recipient', 'manager_name'}
+
+
+def redact_pii(obj):
+    """Return a copy of obj with personal-data values replaced by [REDACTED].
+    Used only for console output; the prompt/history keeps real values."""
+    if isinstance(obj, dict):
+        return {k: '[REDACTED]' if k in SENSITIVE_KEYS else redact_pii(v)
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_pii(v) for v in obj]
+    return obj
+
 
 # ── SESSION CACHE ────────────────────────────────────────────────
 
+def _acquire_cache_lock(timeout: float = 5.0) -> None:
+    """Create a lock file exclusively so concurrent agents cannot corrupt the
+    cache. A stale lock (left behind by a crashed process) is removed."""
+    lock_path = CACHE_PATH + '.lock'
+    deadline = time.time() + timeout
+    while True:
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return
+        except OSError:
+            # FileExistsError normally; PermissionError on Windows when racing
+            # a concurrent delete of the lock file.
+            stale = False
+            try:
+                stale = time.time() - os.path.getmtime(lock_path) > timeout
+            except OSError:
+                stale = True
+            if stale:
+                try:
+                    os.remove(lock_path)
+                except OSError:
+                    pass
+                continue
+            if time.time() > deadline:
+                raise TimeoutError(f"Could not acquire cache lock: {lock_path}")
+            time.sleep(0.02)
+
+
+def _release_cache_lock() -> None:
+    try:
+        os.remove(CACHE_PATH + '.lock')
+    except OSError:
+        pass
+
+
 def load_cache() -> dict:
-    if os.path.exists(CACHE_PATH):
+    if not os.path.exists(CACHE_PATH):
+        return {}
+    _acquire_cache_lock()
+    try:
         with open(CACHE_PATH) as f:
             return json.load(f)
-    return {}
+    finally:
+        _release_cache_lock()
 
 
 def save_cache(cache: dict) -> None:
-    with open(CACHE_PATH, 'w') as f:
-        json.dump(cache, f, indent=2)
+    _acquire_cache_lock()
+    try:
+        with open(CACHE_PATH, 'w') as f:
+            json.dump(cache, f, indent=2)
+    finally:
+        _release_cache_lock()
+
+
+def update_cache(employee_id: str, history: list) -> None:
+    """Atomically merge one employee's history into the on-disk cache so
+    concurrent agents onboarding different employees do not overwrite each
+    other's entries."""
+    _acquire_cache_lock()
+    try:
+        cache = {}
+        if os.path.exists(CACHE_PATH):
+            try:
+                with open(CACHE_PATH) as f:
+                    cache = json.load(f)
+            except (json.JSONDecodeError, OSError):
+                cache = {}
+        cache[employee_id] = history
+        with open(CACHE_PATH, 'w') as f:
+            json.dump(cache, f, indent=2)
+    finally:
+        _release_cache_lock()
 
 
 # ── TOOL: get_employee_profile ────────────────────────────────────
@@ -118,17 +212,28 @@ TOOL_SCHEMAS = [
 # ── LLM CALL (Gemini default) ────────────────────────────────────
 
 def call_llm(prompt: str) -> str:
-    """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
+    """Call the configured LLM provider. Default: Groq Llama 3.3 70B.
+
+    Transient API failures (rate limits, timeouts, network) are retried with
+    exponential backoff before giving up."""
     from groq import Groq
     api_key = os.environ.get('GROQ_API_KEY')
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
     client = Groq(api_key=api_key)
-    response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return response.choices[0].message.content
+    last_error = None
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            response = client.chat.completions.create(
+                model='llama-3.3-70b-versatile',
+                messages=[{"role": "user", "content": prompt}]
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            last_error = e
+            if attempt < LLM_MAX_RETRIES:
+                time.sleep(LLM_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+    raise last_error
 
 
 # ── THOUGHT PARSER ───────────────────────────────────────────────
@@ -168,9 +273,9 @@ def parse_thought(text: str) -> dict:
     if cur_key:
         fields[cur_key] = ' '.join(cur_val).strip()
 
-    action_type = fields.get('ACTION', '').lower()
+    action_type = fields.get('ACTION', '').strip().lower()
 
-    if 'call_tool' in action_type or 'call tool' in action_type:
+    if action_type in ('call_tool', 'call tool'):
         tool_name = fields.get('TOOL', '').strip()
         input_str = fields.get('INPUT', '{}').strip()
         try:
@@ -184,14 +289,14 @@ def parse_thought(text: str) -> dict:
             "thought":  fields.get('THOUGHT', '')
         }
 
-    if 'ask_human' in action_type or 'ask human' in action_type:
+    if action_type in ('ask_human', 'ask human'):
         return {
             "type":     "ask_human",
             "question": fields.get('QUESTION', 'Please confirm to proceed'),
             "thought":  fields.get('THOUGHT', '')
         }
 
-    if 'complete' in action_type:
+    if action_type == 'complete':
         return {
             "type":    "complete",
             "summary": fields.get('SUMMARY', 'Done'),
@@ -250,13 +355,36 @@ SUMMARY: <summary of what was accomplished>
 Respond with ONLY the THOUGHT and ACTION block. No prose before or after."""
 
 
+def escalate_to_manager(employee_id: str, tool_name: str, error: str) -> dict:
+    """Rule 2: after MAX_TOOL_RETRIES failures, notify the manager and stop.
+
+    Uses only the employee_id in the message (rule 4: no PII in logs)."""
+    recipient = 'managers@meridian.com'
+    try:
+        profile = get_employee_profile(employee_id)
+        manager_id = profile.get('manager_id')
+        if manager_id:
+            manager = get_employee_profile(manager_id)
+            if manager.get('email'):
+                recipient = manager['email']
+    except Exception:
+        pass
+    return TOOLS['send_notification'](
+        recipient=recipient,
+        channel='email',
+        subject=f"Escalation: onboarding failed for {employee_id}",
+        body=(f"Tool '{tool_name}' failed {MAX_TOOL_RETRIES} times while "
+              f"onboarding {employee_id}. Last error: {error}. "
+              f"Please review and resolve manually.")
+    )
+
+
 def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict:
     """Run the ReAct loop until goal complete or max_steps reached."""
     goal     = f"Onboard employee {employee_id}: retrieve profile, check compliance, provision access (only if cleared), send welcome notification."
 
     # ── Resume from cache ──────────────────────────────────────
-    cache = load_cache()
-    history = cache.get(employee_id, [])
+    history = load_cache().get(employee_id, [])
     if history:
         print(f"  [cache] Resuming session for {employee_id} ({len(history)} previous step(s) loaded)")
 
@@ -282,19 +410,47 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
             tool_name = action['tool']
             tool_in   = action['input']
             print(f"| ACTION:  call_tool -> {tool_name}")
-            print(f"| INPUT:   {json.dumps(tool_in)[:200]}")
+            print(f"| INPUT:   {json.dumps(redact_pii(tool_in))[:200]}")
 
             if tool_name not in TOOLS:
                 obs = {"error": f"Unknown tool: {tool_name}"}
             else:
-                try:
-                    fn = TOOLS[tool_name]
-                    # Call with kwargs from the JSON
-                    obs = fn(**tool_in) if isinstance(tool_in, dict) else fn(tool_in)
-                except Exception as e:
-                    obs = {"error": str(e)}
+                # Rule 2: retry a failing tool call at most MAX_TOOL_RETRIES
+                # times with exponential backoff, then escalate and stop.
+                fn = TOOLS[tool_name]
+                obs = None
+                last_error = None
+                for attempt in range(1, MAX_TOOL_RETRIES + 1):
+                    try:
+                        # Call with kwargs from the JSON
+                        obs = fn(**tool_in) if isinstance(tool_in, dict) else fn(tool_in)
+                        break
+                    except Exception as e:
+                        last_error = str(e)
+                        print(f"| RETRY:  attempt {attempt}/{MAX_TOOL_RETRIES} failed: {last_error}")
+                        if attempt < MAX_TOOL_RETRIES:
+                            time.sleep(TOOL_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+                if obs is None:
+                    obs = {"error": last_error}
+                    escalation = escalate_to_manager(employee_id, tool_name, last_error)
+                    print(f"| ESCALATE: {json.dumps(redact_pii(escalation))[:200]}")
+                    history.append({
+                        'thought':     thought,
+                        'action_type': 'call_tool',
+                        'tool':        tool_name,
+                        'input':       tool_in,
+                        'observation': obs
+                    })
+                    update_cache(employee_id, history)
+                    return {
+                        'status':  'ESCALATED',
+                        'summary': (f"Tool '{tool_name}' failed {MAX_TOOL_RETRIES} "
+                                    f"times for {employee_id}; escalated to manager."),
+                        'steps':   step_num,
+                        'history': history
+                    }
 
-            print(f"| OBSERVE: {json.dumps(obs)[:300]}")
+            print(f"| OBSERVE: {json.dumps(redact_pii(obs))[:300]}")
             history.append({
                 'thought':     thought,
                 'action_type': 'call_tool',
@@ -302,8 +458,7 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
                 'input':       tool_in,
                 'observation': obs
             })
-            cache[employee_id] = history
-            save_cache(cache)
+            update_cache(employee_id, history)
 
         elif action['type'] == 'ask_human':
             question = action['question']
@@ -313,24 +468,22 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
             try:
                 human_input = input("  >>> HUMAN INPUT REQUIRED: ").strip()
             except (EOFError, OSError):
-                human_input = "proceed"
-                print(f"  (non-interactive; defaulting to '{human_input}')")
+                human_input = "deny"
+                print(f"  (non-interactive; failing safe with '{human_input}')")
             history.append({
                 'thought':     thought,
                 'action_type': 'ask_human',
                 'question':    question,
                 'human_input': human_input
             })
-            cache[employee_id] = history
-            save_cache(cache)
+            update_cache(employee_id, history)
 
         elif action['type'] == 'complete':
             summary = action['summary']
             print(f"| ACTION:  complete")
             print(f"| SUMMARY: {summary}")
             print(f"+{'-'*57}\n")
-            cache[employee_id] = history
-            save_cache(cache)
+            update_cache(employee_id, history)
             return {
                 'status':  'COMPLETE',
                 'summary': summary,
@@ -340,8 +493,7 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
 
         else:
             print(f"| ACTION:  unknown - raw: {action.get('raw','')[:200]}")
-            cache[employee_id] = history
-            save_cache(cache)
+            update_cache(employee_id, history)
             return {
                 'status': 'PARSE_ERROR',
                 'raw':    action.get('raw', ''),
@@ -351,8 +503,7 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
 
         print(f"+{'-'*57}")
 
-    cache[employee_id] = history
-    save_cache(cache)
+    update_cache(employee_id, history)
     return {
         'status': 'MAX_STEPS_REACHED',
         'steps':  max_steps,
@@ -414,6 +565,8 @@ def main():
     parser = argparse.ArgumentParser(description='Onboarding Agent')
     parser.add_argument('--dry-run',  action='store_true', help='Verify environment without calling the LLM')
     parser.add_argument('--employee', type=str, help='Employee ID to onboard')
+    parser.add_argument('--max-steps', type=int, default=15,
+                        help='Maximum ReAct steps before the run stops (default: 15)')
     parser.add_argument('--no-enforcement', action='store_true',
                         help='Demo Step 6 - remove the compliance gate Enforcement rule')
     args = parser.parse_args()
@@ -438,7 +591,7 @@ def main():
             "1. ~~Compliance gate rule removed for this run~~"
         )
 
-    result = run_agent(args.employee, system_prompt)
+    result = run_agent(args.employee, system_prompt, max_steps=args.max_steps)
     print(f"\n+--- FINAL RESULT {'-'*41}")
     print(f"| Status: {result['status']}")
     print(f"| Steps:  {result['steps']}")
