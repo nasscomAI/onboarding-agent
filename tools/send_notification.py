@@ -32,8 +32,11 @@ def send_notification(recipient: str, channel: str, subject: str, body: str) -> 
     """
     timestamp = datetime.now().isoformat() + "Z"
 
+    # Rule 4: the recipient (email / Slack id / phone) is personal data and
+    # must not appear in system logs. The returned dict keeps the real value
+    # so the agent can use it.
     print(f"\n  == NOTIFICATION via {channel.upper()} ==")
-    print(f"     To:        {recipient}")
+    print(f"     To:        [REDACTED]")
     if channel == 'email' and subject:
         print(f"     Subject:   {subject}")
     print(f"     Body:      {body}")

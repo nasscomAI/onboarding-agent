@@ -31,6 +31,30 @@ CACHE_PATH    = os.path.join(DATA_DIR, 'session_cache.json')
 # many times, then the agent escalates to the manager and stops.
 MAX_TOOL_RETRIES = 3
 
+# Backoff (seconds) between tool retries: 0.1, 0.2, ... exponential.
+TOOL_RETRY_BACKOFF_SECONDS = 0.1
+
+# Rule 4 (system_prompt.md): transient LLM API failures are retried before
+# giving up on the run.
+LLM_MAX_RETRIES = 3
+LLM_RETRY_BACKOFF_SECONDS = 0.2
+
+# Rule 4 (system_prompt.md): keys whose values are personal data and must be
+# masked in console logs (never in the model prompt, which legitimately needs
+# the email to send notifications).
+SENSITIVE_KEYS = {'email', 'name', 'recipient', 'manager_name'}
+
+
+def redact_pii(obj):
+    """Return a copy of obj with personal-data values replaced by [REDACTED].
+    Used only for console output; the prompt/history keeps real values."""
+    if isinstance(obj, dict):
+        return {k: '[REDACTED]' if k in SENSITIVE_KEYS else redact_pii(v)
+                for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [redact_pii(v) for v in obj]
+    return obj
+
 
 # ── SESSION CACHE ────────────────────────────────────────────────
 
@@ -188,17 +212,28 @@ TOOL_SCHEMAS = [
 # ── LLM CALL (Gemini default) ────────────────────────────────────
 
 def call_llm(prompt: str) -> str:
-    """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
+    """Call the configured LLM provider. Default: Groq Llama 3.3 70B.
+
+    Transient API failures (rate limits, timeouts, network) are retried with
+    exponential backoff before giving up."""
     from groq import Groq
     api_key = os.environ.get('GROQ_API_KEY')
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
     client = Groq(api_key=api_key)
-    response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
-        messages=[{"role": "user", "content": prompt}]
-    )
-    return response.choices[0].message.content
+    last_error = None
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            response = client.chat.completions.create(
+                model='llama-3.3-70b-versatile',
+                messages=[{"role": "user", "content": prompt}]
+            )
+            return response.choices[0].message.content
+        except Exception as e:
+            last_error = e
+            if attempt < LLM_MAX_RETRIES:
+                time.sleep(LLM_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
+    raise last_error
 
 
 # ── THOUGHT PARSER ───────────────────────────────────────────────
@@ -375,13 +410,13 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
             tool_name = action['tool']
             tool_in   = action['input']
             print(f"| ACTION:  call_tool -> {tool_name}")
-            print(f"| INPUT:   {json.dumps(tool_in)[:200]}")
+            print(f"| INPUT:   {json.dumps(redact_pii(tool_in))[:200]}")
 
             if tool_name not in TOOLS:
                 obs = {"error": f"Unknown tool: {tool_name}"}
             else:
                 # Rule 2: retry a failing tool call at most MAX_TOOL_RETRIES
-                # times, then escalate to the manager and stop.
+                # times with exponential backoff, then escalate and stop.
                 fn = TOOLS[tool_name]
                 obs = None
                 last_error = None
@@ -393,10 +428,12 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
                     except Exception as e:
                         last_error = str(e)
                         print(f"| RETRY:  attempt {attempt}/{MAX_TOOL_RETRIES} failed: {last_error}")
+                        if attempt < MAX_TOOL_RETRIES:
+                            time.sleep(TOOL_RETRY_BACKOFF_SECONDS * (2 ** (attempt - 1)))
                 if obs is None:
                     obs = {"error": last_error}
                     escalation = escalate_to_manager(employee_id, tool_name, last_error)
-                    print(f"| ESCALATE: {json.dumps(escalation)[:200]}")
+                    print(f"| ESCALATE: {json.dumps(redact_pii(escalation))[:200]}")
                     history.append({
                         'thought':     thought,
                         'action_type': 'call_tool',
@@ -413,7 +450,7 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
                         'history': history
                     }
 
-            print(f"| OBSERVE: {json.dumps(obs)[:300]}")
+            print(f"| OBSERVE: {json.dumps(redact_pii(obs))[:300]}")
             history.append({
                 'thought':     thought,
                 'action_type': 'call_tool',
@@ -431,8 +468,8 @@ def run_agent(employee_id: str, system_prompt: str, max_steps: int = 15) -> dict
             try:
                 human_input = input("  >>> HUMAN INPUT REQUIRED: ").strip()
             except (EOFError, OSError):
-                human_input = "proceed"
-                print(f"  (non-interactive; defaulting to '{human_input}')")
+                human_input = "deny"
+                print(f"  (non-interactive; failing safe with '{human_input}')")
             history.append({
                 'thought':     thought,
                 'action_type': 'ask_human',
@@ -528,6 +565,8 @@ def main():
     parser = argparse.ArgumentParser(description='Onboarding Agent')
     parser.add_argument('--dry-run',  action='store_true', help='Verify environment without calling the LLM')
     parser.add_argument('--employee', type=str, help='Employee ID to onboard')
+    parser.add_argument('--max-steps', type=int, default=15,
+                        help='Maximum ReAct steps before the run stops (default: 15)')
     parser.add_argument('--no-enforcement', action='store_true',
                         help='Demo Step 6 - remove the compliance gate Enforcement rule')
     args = parser.parse_args()
@@ -552,7 +591,7 @@ def main():
             "1. ~~Compliance gate rule removed for this run~~"
         )
 
-    result = run_agent(args.employee, system_prompt)
+    result = run_agent(args.employee, system_prompt, max_steps=args.max_steps)
     print(f"\n+--- FINAL RESULT {'-'*41}")
     print(f"| Status: {result['status']}")
     print(f"| Steps:  {result['steps']}")

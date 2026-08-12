@@ -21,6 +21,7 @@ import json
 import time
 import random
 import string
+import types
 import contextlib
 import subprocess
 import threading
@@ -393,6 +394,7 @@ def test_loop_unknown_tool_recovers(isolated_cache, monkeypatch, capsys):
 def test_loop_tool_exception_escalates(isolated_cache, monkeypatch, capsys):
     # A tool given bad argument types retries MAX_TOOL_RETRIES times, then
     # escalates to the manager and stops (rule 2).
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     fake = make_fake_llm([
         "THOUGHT: bad args\nACTION: call_tool\nTOOL: provision_access\n"
         "INPUT: [\"not\", \"a\", \"dict\"]",
@@ -406,6 +408,7 @@ def test_loop_tool_exception_escalates(isolated_cache, monkeypatch, capsys):
 def test_loop_list_input_escalates(isolated_cache, monkeypatch, capsys):
     # INPUT given as a JSON array is passed positionally; if the tool cannot
     # handle it, the failure retries and then escalates (rule 2).
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     fake = make_fake_llm([
         "THOUGHT: list\nACTION: call_tool\nTOOL: get_employee_profile\n"
         "INPUT: [\"EMP-2026-0849\"]",
@@ -419,6 +422,7 @@ def test_loop_list_input_escalates(isolated_cache, monkeypatch, capsys):
 def test_loop_retries_then_succeeds(isolated_cache, monkeypatch, capsys):
     # A tool that fails on the first two attempts but succeeds on the third
     # must be retried (rule 2) and the run completes.
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     counter = {'n': 0}
     def flaky(**kw):
         counter['n'] += 1
@@ -441,6 +445,7 @@ def test_loop_retries_then_succeeds(isolated_cache, monkeypatch, capsys):
 def test_loop_escalates_after_all_retries(isolated_cache, monkeypatch, capsys):
     # A tool that always fails retries MAX_TOOL_RETRIES times, then the run
     # stops with status ESCALATED.
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     counter = {'n': 0}
     def always_fail(**kw):
         counter['n'] += 1
@@ -459,6 +464,7 @@ def test_loop_escalates_after_all_retries(isolated_cache, monkeypatch, capsys):
 
 def test_escalation_notifies_actual_manager(isolated_cache, monkeypatch, capsys):
     # Escalation emails go to the employee's manager email (no PII in body).
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     sent = []
     def recording_notification(recipient, channel, subject, body):
         sent.append((recipient, channel, subject, body))
@@ -481,6 +487,7 @@ def test_escalation_notifies_actual_manager(isolated_cache, monkeypatch, capsys)
 
 
 def test_escalation_unknown_employee_uses_fallback(isolated_cache, monkeypatch, capsys):
+    monkeypatch.setattr(agent, 'TOOL_RETRY_BACKOFF_SECONDS', 0)
     sent = []
     def recording_notification(recipient, channel, subject, body):
         sent.append(recipient)
@@ -518,6 +525,98 @@ def test_loop_parse_error(isolated_cache, monkeypatch, capsys):
     assert 'dance' in result['raw']
 
 
+def test_redact_pii_masks_sensitive_keys():
+    data = {
+        'name': 'Priya Sharma', 'email': 'priya.sharma@meridian.com',
+        'recipient': 'priya.sharma@meridian.com', 'manager_name': 'Vikram Nair',
+        'role': 'Software Engineer', 'level': 'L4',
+        'access_profile': {'github': 'platform-team'},
+        'items': ['a', 'b'],
+    }
+    red = agent.redact_pii(data)
+    assert red['name'] == '[REDACTED]'
+    assert red['email'] == '[REDACTED]'
+    assert red['recipient'] == '[REDACTED]'
+    assert red['manager_name'] == '[REDACTED]'
+    assert red['role'] == 'Software Engineer'
+    assert red['access_profile']['github'] == 'platform-team'
+    assert red['items'] == ['a', 'b']
+    assert data['email'] == 'priya.sharma@meridian.com'  # original untouched
+
+
+def test_console_log_redacts_pii(isolated_cache, monkeypatch, capsys):
+    # Rule 4: employee email/name must never appear in console logs, even
+    # though the model prompt and tool results still contain them.
+    fake = make_fake_llm([
+        "THOUGHT: fetch\nACTION: call_tool\nTOOL: get_employee_profile\n"
+        "INPUT: {\"employee_id\": \"EMP-2026-0849\"}",
+        "THOUGHT: notify\nACTION: call_tool\nTOOL: send_notification\n"
+        "INPUT: {\"recipient\": \"arjun.reddy@meridian.com\", \"channel\": \"email\", "
+        "\"subject\": \"Welcome\", \"body\": \"Welcome aboard\"}",
+        "THOUGHT: done\nACTION: complete\nSUMMARY: done",
+    ])
+    monkeypatch.setattr(agent, 'call_llm', fake)
+    agent.run_agent('EMP-2026-0849', 'sys prompt')
+    out = capsys.readouterr().out
+    assert 'arjun.reddy@meridian.com' not in out
+    assert 'Arjun Reddy' not in out
+    assert 'priya.sharma@meridian.com' not in out
+    assert '[REDACTED]' in out
+
+
+# ── D.2 call_llm retry (transient Groq failures) ─────────────────
+
+def _fake_groq(create_impl):
+    """Build a fake groq.Groq whose chat.completions.create runs create_impl."""
+    class FakeCompletions:
+        def create(self, **kw):
+            return create_impl()
+    class FakeChat:
+        completions = FakeCompletions()
+    class FakeGroq:
+        def __init__(self, **kw):
+            pass
+        chat = FakeChat()
+    return FakeGroq
+
+
+def test_call_llm_retries_then_succeeds(monkeypatch):
+    monkeypatch.setattr(agent, 'LLM_RETRY_BACKOFF_SECONDS', 0)
+    monkeypatch.setenv('GROQ_API_KEY', 'test-key')
+    counter = {'n': 0}
+    def create_impl():
+        counter['n'] += 1
+        if counter['n'] < 3:
+            raise RuntimeError('rate limited')
+        msg = types.SimpleNamespace(content='ACTION: complete')
+        choice = types.SimpleNamespace(message=msg)
+        return types.SimpleNamespace(choices=[choice])
+    import groq
+    monkeypatch.setattr(groq, 'Groq', _fake_groq(create_impl))
+    assert agent.call_llm('prompt') == 'ACTION: complete'
+    assert counter['n'] == 3
+
+
+def test_call_llm_gives_up_after_retries(monkeypatch):
+    monkeypatch.setattr(agent, 'LLM_RETRY_BACKOFF_SECONDS', 0)
+    monkeypatch.setenv('GROQ_API_KEY', 'test-key')
+    counter = {'n': 0}
+    def create_impl():
+        counter['n'] += 1
+        raise RuntimeError('always down')
+    import groq
+    monkeypatch.setattr(groq, 'Groq', _fake_groq(create_impl))
+    with pytest.raises(RuntimeError):
+        agent.call_llm('prompt')
+    assert counter['n'] == agent.LLM_MAX_RETRIES == 3
+
+
+def test_call_llm_missing_key_raises(monkeypatch):
+    monkeypatch.delenv('GROQ_API_KEY', raising=False)
+    with pytest.raises(RuntimeError, match='GROQ_API_KEY'):
+        agent.call_llm('prompt')
+
+
 def test_loop_ask_human_non_interactive(isolated_cache, monkeypatch, capsys):
     monkeypatch.setattr('builtins.input', lambda *a, **k: (_ for _ in ()).throw(EOFError()))
     fake = make_fake_llm([
@@ -528,7 +627,8 @@ def test_loop_ask_human_non_interactive(isolated_cache, monkeypatch, capsys):
     result = agent.run_agent('EMP-2026-0849', 'sys prompt')
     assert result['status'] == 'COMPLETE'
     assert result['history'][0]['action_type'] == 'ask_human'
-    assert result['history'][0]['human_input'] == 'proceed'
+    # Fail-safe: non-interactive input must NOT auto-approve access.
+    assert result['history'][0]['human_input'] == 'deny'
 
 
 def test_loop_cache_persists_and_resumes(isolated_cache, monkeypatch, capsys):
@@ -594,6 +694,16 @@ def test_cli_no_args_prints_help():
 
 def test_cli_bad_flag_exits_two():
     proc = run_cli('--not-a-real-flag')
+    assert proc.returncode == 2
+
+
+def test_cli_accepts_max_steps():
+    proc = run_cli('--dry-run', '--max-steps', '5')
+    assert proc.returncode == 0
+
+
+def test_cli_rejects_non_int_max_steps():
+    proc = run_cli('--dry-run', '--max-steps', 'abc')
     assert proc.returncode == 2
 
 
