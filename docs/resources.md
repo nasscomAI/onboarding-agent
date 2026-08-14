@@ -14,6 +14,7 @@ Curated links for students who want to learn the tooling behind this repo.
 - `argparse`: https://docs.python.org/3/library/argparse.html
 - `csv`: https://docs.python.org/3/library/csv.html
 - `json`: https://docs.python.org/3/library/json.html
+- `typing`: https://docs.python.org/3/library/typing.html
 
 ## Agent building
 
