@@ -17,6 +17,17 @@ import argparse
 import importlib.util
 from datetime import datetime
 
+# Load .env if present
+env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env')
+if os.path.exists(env_path):
+    with open(env_path) as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith('#') and '=' in line:
+                key, val = line.split('=', 1)
+                os.environ[key.strip()] = val.strip().strip("'\"")
+
+
 # ── PATHS ─────────────────────────────────────────────────────────
 ROOT          = os.path.dirname(os.path.abspath(__file__))
 TOOLS_DIR     = os.path.join(ROOT, 'tools')
