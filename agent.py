@@ -115,17 +115,25 @@ TOOL_SCHEMAS = [
 ]
 
 
-# ── LLM CALL (Gemini default) ────────────────────────────────────
+# ── LLM CALL (Groq default) ─────────────────────────────────────
+
+# llama-3.3-70b-versatile has been retired from Groq's catalogue (as of
+# this workshop run it returns a 404 model_not_found for every key, new
+# or old) — openai/gpt-oss-120b is the current equivalent-tier model
+# available on the free tier. Run `client.models.list()` if this drifts
+# again; Groq's available models change over time.
+GROQ_MODEL = 'openai/gpt-oss-120b'
+
 
 def call_llm(prompt: str) -> str:
-    """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
+    """Call the configured LLM provider. Default: Groq / openai/gpt-oss-120b."""
     from groq import Groq
     api_key = os.environ.get('GROQ_API_KEY')
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
     client = Groq(api_key=api_key)
     response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
+        model=GROQ_MODEL,
         messages=[{"role": "user", "content": prompt}]
     )
     return response.choices[0].message.content
@@ -399,7 +407,7 @@ def dry_run() -> None:
 
     # 4. LLM key check
     key = os.environ.get('GROQ_API_KEY')
-    print(f"\nLLM provider: Groq / llama-3.3-70b-versatile")
+    print(f"\nLLM provider: Groq / {GROQ_MODEL}")
     print(f"  [{'SET' if key else 'UNSET'}] GROQ_API_KEY {'set' if key else 'NOT SET - agent will fail when run'}")
 
     print("\n" + "=" * 60)
