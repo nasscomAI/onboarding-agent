@@ -118,17 +118,44 @@ TOOL_SCHEMAS = [
 # ── LLM CALL (Gemini default) ────────────────────────────────────
 
 def call_llm(prompt: str) -> str:
-    """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
-    from groq import Groq
-    api_key = os.environ.get('GROQ_API_KEY')
-    if not api_key:
-        raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
-    client = Groq(api_key=api_key)
-    response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
-        messages=[{"role": "user", "content": prompt}]
+    """Call the configured LLM provider (Groq, OpenAI, or compatible). Default: Groq Llama 3.3 70B."""
+    # 1. Groq (Primary / Workshop default)
+    groq_key = os.environ.get('GROQ_API_KEY')
+    if groq_key:
+        from groq import Groq
+        client = Groq(api_key=groq_key)
+        response = client.chat.completions.create(
+            model=os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile'),
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.2
+        )
+        return response.choices[0].message.content
+
+    # 2. OpenAI / OpenRouter / Custom compatible fallback
+    openai_key = os.environ.get('OPENAI_API_KEY')
+    if openai_key:
+        try:
+            from openai import OpenAI
+            client = OpenAI(
+                api_key=openai_key,
+                base_url=os.environ.get('OPENAI_BASE_URL')
+            )
+            model = os.environ.get('OPENAI_MODEL', 'gpt-4o-mini')
+            response = client.chat.completions.create(
+                model=model,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2
+            )
+            return response.choices[0].message.content
+        except ImportError:
+            pass
+
+    raise RuntimeError(
+        "No LLM API key configured.\n"
+        "Please set one of the following environment variables:\n"
+        "  export GROQ_API_KEY='your-groq-key'   (Recommended, free at https://console.groq.com)\n"
+        "  export OPENAI_API_KEY='your-openai-key'"
     )
-    return response.choices[0].message.content
 
 
 # ── THOUGHT PARSER ───────────────────────────────────────────────
@@ -173,6 +200,11 @@ def parse_thought(text: str) -> dict:
     if 'call_tool' in action_type or 'call tool' in action_type:
         tool_name = fields.get('TOOL', '').strip()
         input_str = fields.get('INPUT', '{}').strip()
+        # Clean markdown code fences if LLM wrapped JSON in ```json ... ```
+        if input_str.startswith('```'):
+            input_str = input_str.strip('`')
+            if input_str.startswith('json'):
+                input_str = input_str[4:].strip()
         try:
             tool_input = json.loads(input_str)
         except json.JSONDecodeError:
@@ -408,15 +440,41 @@ def dry_run() -> None:
     print("  python agent.py --employee EMP-2026-0847")
 
 
+def list_employees() -> None:
+    """Display all employees in the database and their current compliance status."""
+    with open(EMPLOYEES_DB) as f:
+        employees = json.load(f)
+    with open(COMPLIANCE_DB) as f:
+        compliance_db = json.load(f)
+
+    print("\nMeridian Financial Services — Employee Directory")
+    print("=" * 85)
+    print(f"{'EMPLOYEE ID':<16} {'NAME':<18} {'DEPARTMENT':<24} {'ROLE':<18} {'COMPLIANCE':<10}")
+    print("-" * 85)
+    for emp_id, emp in employees.items():
+        comp = compliance_db.get(emp_id, {}).get('overall_status', 'UNKNOWN')
+        name = emp.get('name', 'N/A')
+        dept = emp.get('department', 'N/A')
+        role = emp.get('role', 'N/A')
+        print(f"{emp_id:<16} {name:<18} {dept:<24} {role:<18} {comp:<10}")
+    print("=" * 85 + "\n")
+
+
 # ── CLI ──────────────────────────────────────────────────────────
 
 def main():
     parser = argparse.ArgumentParser(description='Onboarding Agent')
     parser.add_argument('--dry-run',  action='store_true', help='Verify environment without calling the LLM')
+    parser.add_argument('--list', '--list-employees', dest='list_employees', action='store_true',
+                        help='List all mock employees and their compliance statuses')
     parser.add_argument('--employee', type=str, help='Employee ID to onboard')
     parser.add_argument('--no-enforcement', action='store_true',
                         help='Demo Step 6 - remove the compliance gate Enforcement rule')
     args = parser.parse_args()
+
+    if args.list_employees:
+        list_employees()
+        return
 
     if args.dry_run:
         dry_run()
