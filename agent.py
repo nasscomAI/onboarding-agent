@@ -125,7 +125,7 @@ def call_llm(prompt: str) -> str:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
     client = Groq(api_key=api_key)
     response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
+        model='openai/gpt-oss-120b',
         messages=[{"role": "user", "content": prompt}]
     )
     return response.choices[0].message.content
@@ -399,7 +399,7 @@ def dry_run() -> None:
 
     # 4. LLM key check
     key = os.environ.get('GROQ_API_KEY')
-    print(f"\nLLM provider: Groq / llama-3.3-70b-versatile")
+    print(f"\nLLM provider: Groq / openai/gpt-oss-120b")
     print(f"  [{'SET' if key else 'UNSET'}] GROQ_API_KEY {'set' if key else 'NOT SET - agent will fail when run'}")
 
     print("\n" + "=" * 60)
