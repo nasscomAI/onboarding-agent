@@ -13,6 +13,7 @@ Run:
 import os
 import sys
 import json
+import re
 import argparse
 import importlib.util
 from datetime import datetime
@@ -436,9 +437,11 @@ def main():
     # Step 6 deliberate failure: strip the compliance gate rule
     if args.no_enforcement:
         print("\n  [!] Running with compliance gate REMOVED - demo mode")
-        system_prompt = system_prompt.replace(
-            "1. **Compliance gate** - Never call provision_access before\n   check_compliance_status returns overall_status: CLEARED. If status is\n   PENDING, send a reminder notification then ask_human for confirmation\n   before proceeding.",
-            "1. ~~Compliance gate rule removed for this run~~"
+        pattern = r'1\.\s*\*\*Compliance gate\*\*[\s\S]*?(?=\n\s*\d+\.|\Z)'
+        system_prompt = re.sub(
+            pattern,
+            "1. ~~Compliance gate rule removed for this run~~",
+            system_prompt
         )
 
     result = run_agent(args.employee, system_prompt)
