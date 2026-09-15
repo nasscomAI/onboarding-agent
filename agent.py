@@ -118,16 +118,31 @@ TOOL_SCHEMAS = [
 # ── LLM CALL (Gemini default) ────────────────────────────────────
 
 def call_llm(prompt: str) -> str:
-    """Call the configured LLM provider. Default: Groq Llama 3.3 70B."""
+    """Call the configured LLM provider. Default: Groq Llama 3.3 70B (with fallback)."""
     from groq import Groq
     api_key = os.environ.get('GROQ_API_KEY')
     if not api_key:
         raise RuntimeError("GROQ_API_KEY not set. Run: export GROQ_API_KEY=your-key")
     client = Groq(api_key=api_key)
-    response = client.chat.completions.create(
-        model='llama-3.3-70b-versatile',
-        messages=[{"role": "user", "content": prompt}]
-    )
+    model = os.environ.get('GROQ_MODEL', 'llama-3.3-70b-versatile')
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            messages=[{"role": "user", "content": prompt}]
+        )
+    except Exception as e:
+        if 'model_not_found' in str(e) or 'does not exist' in str(e):
+            fallback_models = ['openai/gpt-oss-120b', 'qwen/qwen3.8-27b', 'openai/gpt-oss-20b']
+            for fb in fallback_models:
+                try:
+                    response = client.chat.completions.create(
+                        model=fb,
+                        messages=[{"role": "user", "content": prompt}]
+                    )
+                    return response.choices[0].message.content
+                except Exception:
+                    continue
+        raise
     return response.choices[0].message.content
 
 
