@@ -360,3 +360,9 @@ At the end, you should have:
 - a commit with a clear message
 - a pushed branch
 - a pull request opened against `main`
+
+## 404 Model Not Found on Groq
+If you encounter a `404 model_not_found` error, 
+verify accessible models for your API key by running:
+`py -c "import os; from groq import Groq; client = Groq(api_key=os.environ['GROQ_API_KEY']); print([m.id for m in client.models.list().data])"`
+Update line 127 in `agent.py` to match an available model ID.

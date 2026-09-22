@@ -54,3 +54,7 @@ between a deployable agent and an audit finding.
    notifications (send_notification with channel=email), you MUST use
    the actual email address from the employee's profile as the
    recipient — not the employee_id.
+   
+ 5. **Error handling instructions** - "If a tool call fails due to invalid 
+   JSON formatting or missing parameters, retry the query once before 
+   aborting the onboarding sequence."

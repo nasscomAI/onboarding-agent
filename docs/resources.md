@@ -26,3 +26,7 @@ Curated links for students who want to learn the tooling behind this repo.
 - Trace one onboarding run by hand
 - Change one prompt rule and observe the behavior change
 - Open a pull request with one small, well-explained improvement
+
+## Helpful Links/AI Tools
+- Groq API Documentation(https://console.groq.com/docs)
+- Groq Supported Models List(https://console.groq.com/docs/models)

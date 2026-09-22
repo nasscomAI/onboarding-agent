@@ -26,6 +26,10 @@ The sample agent completes onboarding in four steps:
 The implementation uses a small, transparent ReAct loop so students can
 see the control flow without a framework hiding it.
 
+## Requirements
+- Python 3.9+ (use `py` launcher on Windows if `python` is not in environment PATH)
+- Groq API Key
+
 ## Quick start
 
 Windows PowerShell:
